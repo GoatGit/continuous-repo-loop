@@ -1,0 +1,43 @@
+{
+  "name": "continuous-repo-loop",
+  "version": "0.1.0",
+  "description": "Local, zero-GitHub-Actions continuous engineering loop (audit -> fix -> independent review & guarded merge + GitHub Discussions triage)",
+  "license": "MIT",
+  "type": "module",
+  "author": "GoatGit",
+  "bin": {
+    "continuous-repo-loop": "./bin/cli.mjs"
+  },
+  "files": [
+    "bin",
+    "SKILL.md",
+    "scripts",
+    "templates",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "ai-agent",
+    "agent-skill",
+    "code-review",
+    "automation",
+    "github",
+    "git-worktree",
+    "schedule",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GoatGit/continuous-repo-loop.git"
+  },
+  "homepage": "https://github.com/GoatGit/continuous-repo-loop#readme",
+  "bugs": {
+    "url": "https://github.com/GoatGit/continuous-repo-loop/issues"
+  },
+  "scripts": {
+    "check": "node --check bin/cli.mjs && bash -n scripts/lock.sh && python3 -m py_compile scripts/init_repo.py scripts/preflight.py"
+  }
+}
