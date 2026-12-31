@@ -38,6 +38,6 @@
     "url": "https://github.com/GoatGit/continuous-repo-loop/issues"
   },
   "scripts": {
-    "check": "node --check bin/cli.mjs && bash -n scripts/lock.sh && python3 -m py_compile scripts/init_repo.py scripts/preflight.py"
+    "check": "node --check bin/cli.mjs && bash -n scripts/lock.sh && PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile scripts/init_repo.py scripts/preflight.py"
   }
 }
