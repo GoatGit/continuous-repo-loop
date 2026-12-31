@@ -23,46 +23,136 @@ Commands:
                   Default target: ~/.agents/skills/${SKILL_NAME}
                   With --project: ./.agents/skills/${SKILL_NAME}
   init            Initialize a per-repo runtime directory at ~/.cache/<slug>-auto/
-                  by forwarding arguments to scripts/init_repo.py.
-                  Supports --create-labels, --seed-discussions, --modules, --symlink,
-                  --r2-prefix, --forbidden-prefix, --forbidden-exact, --out, etc.
+                  via scripts/init_repo.py.
+
+Init options:
+  --slug <name>               Runtime directory slug (default: repo name)
+  --out <dir>                 Override runtime directory (must be outside --repo-dir)
+  --base-branch <branch>      Target branch (default: main)
+  --worktree-root <dir>       Override worktree directory (must be outside --repo-dir)
+  --modules <a,b>             Comma-separated rotating audit modules (default: src)
+  --symlink <a,b>             Relative build/dep paths symlinked into worktrees
+  --r2-prefix <a,b>           Extra R2 path prefixes (appended to defaults)
+  --forbidden-prefix <a,b>    Extra forbidden path prefixes (appended to defaults)
+  --forbidden-exact <a,b>     Extra forbidden exact file paths (appended to defaults)
+  --create-labels             Create/update GitHub workflow labels via gh
+  --seed-discussions          Baseline existing GitHub Discussions timestamps
+  --force-discussions         Overwrite existing baseline entries when seeding
+  --force-prompts             Re-render prompt templates from state.json
+  --upgrade-scripts           Replace existing lock.sh and preflight.py
 `);
 }
 
+function isProtectedPath(targetDir) {
+  const resolved = path.resolve(targetDir);
+  const parsedRoot = path.parse(resolved).root;
+  const home = path.resolve(os.homedir());
+  const cwd = path.resolve(process.cwd());
+  if (
+    resolved === parsedRoot ||
+    resolved === home ||
+    resolved === cwd ||
+    resolved === PKG_ROOT
+  ) {
+    return true;
+  }
+  // Refuse deleting any ancestor of PKG_ROOT or cwd.
+  const isAncestor = (parent, child) => {
+    const rel = path.relative(parent, child);
+    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  };
+  return isAncestor(resolved, PKG_ROOT) || isAncestor(resolved, cwd);
+}
+
+function statNoFollow(target) {
+  try {
+    return fs.lstatSync(target);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
 function copySkillDir(targetDir, force) {
-  if (fs.existsSync(targetDir)) {
+  const resolved = path.resolve(targetDir);
+  const existing = statNoFollow(resolved);
+  if (existing) {
     if (!force) {
       console.error(
-        `Target already exists: ${targetDir}\nRe-run with --force to overwrite.`,
+        `Target already exists: ${resolved}\nRe-run with --force to overwrite.`,
       );
       process.exit(1);
     }
-    fs.rmSync(targetDir, { recursive: true, force: true });
+    if (isProtectedPath(resolved)) {
+      console.error(`Refusing to overwrite protected directory: ${resolved}`);
+      process.exit(1);
+    }
+    if (
+      existing.isDirectory() &&
+      fs.readdirSync(resolved).length > 0 &&
+      !fs.existsSync(path.join(resolved, "SKILL.md"))
+    ) {
+      console.error(
+        `Refusing to overwrite non-empty directory without SKILL.md: ${resolved}`,
+      );
+      process.exit(1);
+    }
   }
-  fs.mkdirSync(path.join(targetDir, "scripts"), { recursive: true });
-  fs.mkdirSync(path.join(targetDir, "templates"), { recursive: true });
 
-  fs.copyFileSync(
-    path.join(PKG_ROOT, "SKILL.md"),
-    path.join(targetDir, "SKILL.md"),
-  );
+  const parent = path.dirname(resolved);
+  fs.mkdirSync(parent, { recursive: true });
+  const stageDir = fs.mkdtempSync(path.join(parent, `.${SKILL_NAME}.tmp-`));
+  let backupDir = null;
 
-  for (const name of ["init_repo.py", "lock.sh", "preflight.py"]) {
-    const src = path.join(PKG_ROOT, "scripts", name);
-    const dst = path.join(targetDir, "scripts", name);
-    fs.copyFileSync(src, dst);
-    fs.chmodSync(dst, 0o755);
-  }
-
-  for (const entry of fs.readdirSync(path.join(PKG_ROOT, "templates"))) {
-    if (!entry.endsWith(".md")) continue;
+  try {
+    fs.mkdirSync(path.join(stageDir, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(stageDir, "templates"), { recursive: true });
     fs.copyFileSync(
-      path.join(PKG_ROOT, "templates", entry),
-      path.join(targetDir, "templates", entry),
+      path.join(PKG_ROOT, "SKILL.md"),
+      path.join(stageDir, "SKILL.md"),
     );
+    for (const name of ["init_repo.py", "lock.sh", "preflight.py"]) {
+      const src = path.join(PKG_ROOT, "scripts", name);
+      const dst = path.join(stageDir, "scripts", name);
+      fs.copyFileSync(src, dst);
+      fs.chmodSync(dst, 0o755);
+    }
+    for (const entry of fs.readdirSync(path.join(PKG_ROOT, "templates"))) {
+      if (!entry.endsWith(".md")) continue;
+      fs.copyFileSync(
+        path.join(PKG_ROOT, "templates", entry),
+        path.join(stageDir, "templates", entry),
+      );
+    }
+    const docsSrcDir = path.join(PKG_ROOT, "docs");
+    if (fs.existsSync(docsSrcDir)) {
+      fs.mkdirSync(path.join(stageDir, "docs"), { recursive: true });
+      for (const entry of fs.readdirSync(docsSrcDir)) {
+        if (!entry.endsWith(".md")) continue;
+        fs.copyFileSync(
+          path.join(docsSrcDir, entry),
+          path.join(stageDir, "docs", entry),
+        );
+      }
+    }
+
+    if (existing) {
+      backupDir = path.join(parent, `.${SKILL_NAME}.bak-${process.pid}-${Date.now()}`);
+      fs.renameSync(resolved, backupDir);
+    }
+    fs.renameSync(stageDir, resolved);
+    if (backupDir) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    if (backupDir && !statNoFollow(resolved) && statNoFollow(backupDir)) {
+      fs.renameSync(backupDir, resolved);
+    }
+    throw err;
   }
 
-  console.log(`Installed ${SKILL_NAME} skill to: ${targetDir}`);
+  console.log(`Installed ${SKILL_NAME} skill to: ${resolved}`);
 }
 
 function runInstallSkill(args) {
@@ -77,8 +167,8 @@ function runInstallSkill(args) {
       force = true;
     } else if (arg === "--dir") {
       const value = args[i + 1];
-      if (!value) {
-        console.error("Missing path after --dir");
+      if (!value || value.startsWith("-")) {
+        console.error("Missing valid path after --dir");
         process.exit(64);
       }
       targetDir = path.resolve(value);
@@ -92,13 +182,29 @@ function runInstallSkill(args) {
   copySkillDir(targetDir, force);
 }
 
+function findPython() {
+  const candidates = process.env.PYTHON
+    ? [process.env.PYTHON]
+    : ["python3", "python"];
+  for (const bin of candidates) {
+    const check = spawnSync(bin, ["--version"], { stdio: "ignore" });
+    if (!check.error && check.status === 0) return bin;
+  }
+  return null;
+}
+
 function runInit(args) {
+  const py = findPython();
+  if (!py) {
+    console.error("Python 3 is required but neither python3 nor python was found on PATH.");
+    process.exit(1);
+  }
   const initScript = path.join(PKG_ROOT, "scripts", "init_repo.py");
-  const result = spawnSync("python3", [initScript, ...args], {
+  const result = spawnSync(py, [initScript, ...args], {
     stdio: "inherit",
   });
   if (result.error) {
-    console.error(`Failed to run python3: ${result.error.message}`);
+    console.error(`Failed to run ${py}: ${result.error.message}`);
     process.exit(1);
   }
   process.exit(result.status ?? 1);

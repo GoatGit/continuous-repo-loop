@@ -9,12 +9,18 @@
     "continuous-repo-loop": "./bin/cli.mjs"
   },
   "files": [
-    "bin",
+    "bin/cli.mjs",
     "SKILL.md",
-    "scripts",
-    "templates",
+    "scripts/init_repo.py",
+    "scripts/lock.sh",
+    "scripts/preflight.py",
+    "templates/audit.md",
+    "templates/fix.md",
+    "templates/review.md",
+    "templates/discussions.md",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs/"
   ],
   "keywords": [
     "ai-agent",
@@ -38,6 +44,7 @@
     "url": "https://github.com/GoatGit/continuous-repo-loop/issues"
   },
   "scripts": {
-    "check": "node --check bin/cli.mjs && bash -n scripts/lock.sh && PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile scripts/init_repo.py scripts/preflight.py"
+    "check": "node --check bin/cli.mjs && bash -n scripts/lock.sh && python3 -c \"import ast, sys; [ast.parse(open(p, encoding='utf-8').read(), p) for p in sys.argv[1:]]\" scripts/init_repo.py scripts/preflight.py tests/test_loop.py",
+    "test": "python3 -B -m unittest discover -s tests -p 'test_*.py' -v"
   }
 }
