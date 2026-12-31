@@ -314,6 +314,8 @@ def cmd_fix(args: argparse.Namespace) -> int:
                 "url": issue["url"],
                 "priority": priority,
                 "attempts": attempts,
+                "next_attempt": attempts + 1,
+                "next_attempt_label": f"attempt:{attempts + 1}",
                 "labels": sorted(label_names),
                 "createdAt": issue["createdAt"],
             }
@@ -329,16 +331,19 @@ def cmd_fix(args: argparse.Namespace) -> int:
         )
         return 0
     eligible.sort(key=lambda item: (item["priority"], item["attempts"], item["createdAt"]))
-    selected = eligible[0]
+    max_fixes = int(state.get("max_fixes_per_run", 0) or 0)
+    batch = eligible[:max_fixes] if max_fixes > 0 else eligible
+    selected = batch[0]
     emit(
         {
             "should_run": True,
             "role": "fix",
-            "reason": f"selected issue #{selected['number']} (attempt {selected['attempts'] + 1}/{max_attempts})",
+            "reason": f"found {len(batch)} eligible auto-audit issue(s) (first: #{selected['number']} attempt {selected['next_attempt']}/{max_attempts})",
             "repo": state["repo"],
             "base_branch": state.get("base_branch", "main"),
             "issue": selected,
-            "next_attempt_label": f"attempt:{selected['attempts'] + 1}",
+            "issues": batch,
+            "next_attempt_label": selected["next_attempt_label"],
             "eligible_count": len(eligible),
             "skipped_open_pr": sorted(skipped_open_pr),
             "worktree_root": state["worktree_root"],

@@ -79,7 +79,7 @@ Extra `--forbidden-prefix`, `--forbidden-exact`, and `--r2-prefix` values from `
 | `auto-discussion` | `discussions` | Draft PR derived from a GitHub Discussion (never carries `auto-pr`) |
 | `needs-human` | `fix` / `review` / `discussions` | Halts automation on that Issue/PR until a human intervenes |
 
-`preflight.py fix` automatically skips any `auto-audit` Issue that already has an open PR referencing `Fixes/Closes/Resolves #<n>` or matching branch `auto/fix-<n>-a<k>`.
+`preflight.py fix` automatically skips any `auto-audit` Issue that already has an open PR referencing `Fixes/Closes/Resolves #<n>` or matching branch `auto/fix-<n>-a<k>`, and returns all remaining eligible Issues in `issues` (default unlimited; set `max_fixes_per_run > 0` in `state.json` to cap per run). Each Issue is still handled in its own isolated worktree and PR.
 
 ## 5. GitHub Discussions Safety Model
 

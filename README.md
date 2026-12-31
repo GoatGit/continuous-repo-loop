@@ -8,7 +8,7 @@ Local, **zero-GitHub-Actions** continuous engineering loop for AI coding agents:
 
 ```text
 0 */2 * * *      audit       (read-only)  ──► auto-audit Issues (max 3/run)
-40 */2 * * *     fix         (worktree)   ──► auto-pr PR (max 1/run, red→green)
+40 */2 * * *     fix         (worktree)   ──► auto-pr PR (all eligible, 1 PR/Issue, red→green)
 20 1-23/2 * * *  review      (worktree)   ──► APPROVED + R0/R1 ──► guarded merge
                                           ──► R2 / failure   ──► needs-human
 40 8 * * *       discussions (untrusted)  ──► logs/discussions-YYYY-MM-DD.md
@@ -72,7 +72,7 @@ All runtime files (`state.json`, `lock.sh`, `preflight.py`, `logs/`, `prompts/`,
 | Role | Default Cron | Action | Safety Boundary |
 | --- | --- | --- | --- |
 | `audit` | `0 */2 * * *` | Incremental + rotating module audit, deduped P0/P1 Issues | Read-only; max 3 Issues/run |
-| `fix` | `40 */2 * * *` | Claim 1 `auto-audit` Issue (skipping Issues with open PRs), red→green fix, open `auto-pr` | Isolated worktree; `--worktree` + `--head HEAD` diff gates; never merges |
+| `fix` | `40 */2 * * *` | Process all eligible `auto-audit` Issues (skipping Issues with open PRs; optional `max_fixes_per_run`, default `0` = unlimited), 1 isolated worktree + 1 PR each | `--worktree` + `--head HEAD` diff gates; never mixes Issues; never merges |
 | `review` | `20 1-23/2 * * *` | Independently review **only** `auto-pr`, run tests, guarded merge | Never merges `R2`/`FORBIDDEN`; `--match-head-commit` required |
 | `discussions` | `40 8 * * *` | Incremental 4-bucket triage + optional 1 tiny Draft PR (`disc-<num>`) | Untrusted input; never auto-posts replies, never labels `auto-pr`, never auto-merges |
 | `digest` | `0 9 * * *` | 24h summary of Issues, PRs, merges, Discussions, and live `needs-human` queue | Read-only report (`--offline` skips `gh` query) |

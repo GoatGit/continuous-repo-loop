@@ -253,6 +253,74 @@ class TestInitAndLockAndCli(unittest.TestCase):
             self.assertTrue(digest["paused"])
             self.assertIn("needs_human", digest)
 
+    def test_cmd_fix_returns_all_eligible_issues_and_skips_open_prs(self) -> None:
+        from unittest import mock
+        import argparse
+        import contextlib
+        import io
+
+        issues_data = [
+            {"number": 10, "title": "P1 old", "url": "u10", "labels": [{"name": "severity:P1"}], "createdAt": "2026-01-01T00:00:00Z"},
+            {"number": 11, "title": "P0 new", "url": "u11", "labels": [{"name": "severity:P0"}], "createdAt": "2026-01-02T00:00:00Z"},
+            {"number": 12, "title": "Has open PR", "url": "u12", "labels": [{"name": "severity:P0"}], "createdAt": "2026-01-01T00:00:00Z"},
+            {"number": 13, "title": "P1 newer", "url": "u13", "labels": [{"name": "severity:P1"}], "createdAt": "2026-01-03T00:00:00Z"},
+        ]
+        prs_data = [{"headRefName": "auto/fix-12-a1", "title": "fix #12", "body": "Fixes #12"}]
+
+        def fake_gh_json(args: list[str], timeout: int = 30) -> tuple[bool, list[dict], str]:
+            if args[:2] == ["issue", "list"]:
+                return True, issues_data, ""
+            if args[:2] == ["pr", "list"]:
+                return True, prs_data, ""
+            return False, [], f"unexpected args: {args}"
+
+        def run_fix_with_state(extra: dict) -> dict:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = pathlib.Path(tmp)
+                (base / "state.json").write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "repo": "example/demo",
+                            "repo_dir": tmp,
+                            "base_branch": "main",
+                            "worktree_root": f"{tmp}/wt",
+                            "modules": ["src"],
+                            "paused": False,
+                            "max_fix_attempts": 2,
+                            "max_consecutive_failures": 3,
+                            "consecutive_failures": 0,
+                            "last_run": {},
+                            "history": [],
+                            **extra,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(preflight, "BASE_DIR", base),
+                    mock.patch.object(preflight, "STATE_PATH", base / "state.json"),
+                    mock.patch.object(preflight, "STATE_LOCK_PATH", base / "state.lock"),
+                    mock.patch.object(preflight, "gh_json", side_effect=fake_gh_json),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    rc = preflight.cmd_fix(argparse.Namespace())
+                self.assertEqual(rc, 0)
+                return json.loads(buf.getvalue())
+
+        unlimited = run_fix_with_state({})
+        self.assertTrue(unlimited["should_run"])
+        self.assertEqual(unlimited["skipped_open_pr"], [12])
+        self.assertEqual([i["number"] for i in unlimited["issues"]], [11, 10, 13])
+        self.assertEqual(unlimited["issue"]["number"], 11)
+        self.assertEqual(unlimited["issues"][0]["next_attempt"], 1)
+        self.assertEqual(unlimited["issues"][0]["next_attempt_label"], "attempt:1")
+
+        capped = run_fix_with_state({"max_fixes_per_run": 2})
+        self.assertEqual([i["number"] for i in capped["issues"]], [11, 10])
+        self.assertEqual(capped["eligible_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
