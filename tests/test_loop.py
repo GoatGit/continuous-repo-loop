@@ -428,6 +428,18 @@ class TestInitAndLockAndCli(unittest.TestCase):
                 self.assertEqual([i["number"] for i in disc_out["items"]], [2])
                 self.assertEqual(disc_out["skipped_scout_unconfirmed"], [1])
 
+                # Opt-in include_unconfirmed_scout=True includes #1 immediately.
+                dstate_path = out / "discussions_state.json"
+                dstate_data = json.loads(dstate_path.read_text(encoding="utf-8"))
+                dstate_data["include_unconfirmed_scout"] = True
+                dstate_path.write_text(json.dumps(dstate_data), encoding="utf-8")
+                buf2b = io.StringIO()
+                with contextlib.redirect_stdout(buf2b):
+                    self.assertEqual(preflight.cmd_discussions(argparse.Namespace()), 0)
+                disc_out_b = json.loads(buf2b.getvalue())
+                self.assertEqual([i["number"] for i in disc_out_b["items"]], [1, 2])
+                self.assertEqual(disc_out_b["skipped_scout_unconfirmed"], [])
+
                 buf3 = io.StringIO()
                 with contextlib.redirect_stdout(buf3):
                     rc = preflight.cmd_record_scout(

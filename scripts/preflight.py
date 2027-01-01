@@ -560,6 +560,7 @@ def cmd_discussions(args: argparse.Namespace) -> int:
     disc_conn = repo_data.get("discussions") or {}
     nodes = disc_conn.get("nodes") or []
     seen = dstate.get("seen", {})
+    include_unconfirmed_scout = bool(dstate.get("include_unconfirmed_scout", False))
     changed = []
     skipped_scout_unconfirmed = []
     for n in nodes:
@@ -567,7 +568,12 @@ def cmd_discussions(args: argparse.Namespace) -> int:
         prev = seen.get(key)
         comments_count = (n.get("comments") or {}).get("totalCount", 0)
         reactions_count = (n.get("reactions") or {}).get("totalCount", 0)
-        if SCOUT_KEY_RE.search(n.get("body") or "") and comments_count == 0 and reactions_count == 0:
+        if (
+            not include_unconfirmed_scout
+            and SCOUT_KEY_RE.search(n.get("body") or "")
+            and comments_count == 0
+            and reactions_count == 0
+        ):
             skipped_scout_unconfirmed.append(n["number"])
             continue
         if not prev or prev.get("updatedAt") != n["updatedAt"]:
