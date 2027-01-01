@@ -1,6 +1,6 @@
 {
   "name": "continuous-repo-loop",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Local, zero-GitHub-Actions continuous engineering loop (audit -> fix -> independent review & guarded merge + GitHub Discussions triage)",
   "license": "MIT",
   "type": "module",

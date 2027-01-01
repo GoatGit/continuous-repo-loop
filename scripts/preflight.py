@@ -610,8 +610,11 @@ def cmd_discussions(args: argparse.Namespace) -> int:
             continue
         if ts >= cutoff:
             recent_drafts += 1
-    max_drafts = int(dstate.get("max_draft_prs_per_day", 1))
-    remaining_drafts = max(0, max_drafts - recent_drafts)
+    raw_max_drafts = dstate.get("max_draft_prs_per_day", 1)
+    if raw_max_drafts is None or int(raw_max_drafts) < 0:
+        remaining_drafts: int | None = None
+    else:
+        remaining_drafts = max(0, int(raw_max_drafts) - recent_drafts)
 
     limit = int(dstate.get("max_evaluate_per_day", 5))
     emit(
