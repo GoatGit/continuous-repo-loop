@@ -263,7 +263,7 @@ def main() -> int:
             "max_reviews_per_run": 2,
             "max_consecutive_failures": 3,
             "consecutive_failures": 0,
-            "last_run": {"audit": None, "fix": None, "review": None, "discussions": None, "digest": None},
+            "last_run": {"audit": None, "fix": None, "review": None, "discussions": None, "scout": None, "digest": None},
             "history": [],
         }
         if args.r2_prefix:
@@ -288,7 +288,7 @@ def main() -> int:
         "__WORKTREE_ROOT__": str(state["worktree_root"]),
         "__SYMLINK_BLOCK__": symlink_block(str(state["repo_dir"]), render_symlinks),
     }
-    for tmpl in ("audit.md", "fix.md", "review.md", "discussions.md"):
+    for tmpl in ("audit.md", "fix.md", "review.md", "discussions.md", "scout.md"):
         dst = out_dir / "prompts" / tmpl
         if dst.exists() and not args.force_prompts:
             print(f"Preserved existing {dst}.")
@@ -318,6 +318,27 @@ def main() -> int:
             },
         )
         print(f"Created empty {disc_state} (use --seed-discussions to baseline existing items).")
+
+    scout_state = out_dir / "scout_state.json"
+    if not scout_state.exists():
+        save_json_atomic(
+            scout_state,
+            {
+                "version": 1,
+                "repo": str(state["repo"]),
+                "enabled": True,
+                "mode": "auto_post",
+                "redact_external_refs": True,
+                "category_slug": "ideas",
+                "max_ideas_per_run": 3,
+                "scan_own_repo": True,
+                "sources": [],
+                "last_scout_at": None,
+                "posted_keys": {},
+                "recent_ideas": [],
+            },
+        )
+        print(f"Created {scout_state} (mode=auto_post, redact_external_refs=true).")
 
     print(f"Done. Runtime directory ready at: {out_dir}")
     return 0

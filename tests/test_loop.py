@@ -321,6 +321,140 @@ class TestInitAndLockAndCli(unittest.TestCase):
         self.assertEqual([i["number"] for i in capped["issues"]], [11, 10])
         self.assertEqual(capped["eligible_count"], 3)
 
+    def test_scout_preflight_record_and_discussions_anti_loop(self) -> None:
+        from unittest import mock
+        import argparse
+        import contextlib
+        import io
+        import stat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            out = root / "runtime"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "init_repo.py"),
+                    "--repo",
+                    "example/demo",
+                    "--repo-dir",
+                    str(repo),
+                    "--out",
+                    str(out),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            scout_prompt = (out / "prompts" / "scout.md").read_text(encoding="utf-8")
+            self.assertNotIn("__BASE_DIR__", scout_prompt)
+            self.assertNotIn("__REPO__", scout_prompt)
+            sstate = json.loads((out / "scout_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(sstate["mode"], "auto_post")
+            self.assertTrue(sstate["redact_external_refs"])
+            self.assertEqual(sstate["category_slug"], "ideas")
+
+            fake_graphql = {
+                "data": {
+                    "repository": {
+                        "id": "R_123",
+                        "hasDiscussionsEnabled": True,
+                        "discussionCategories": {
+                            "nodes": [
+                                {"id": "DIC_general", "name": "General", "slug": "general"},
+                                {"id": "DIC_ideas", "name": "Ideas", "slug": "ideas"},
+                            ]
+                        },
+                        "discussions": {
+                            "pageInfo": {"hasNextPage": False},
+                            "nodes": [
+                                {
+                                    "number": 1,
+                                    "title": "Auto idea (unconfirmed)",
+                                    "body": "<!-- scout-key: workflow:retry -->\nProposal",
+                                    "url": "https://example.com/1",
+                                    "updatedAt": "2026-01-01T00:00:00Z",
+                                    "createdAt": "2026-01-01T00:00:00Z",
+                                    "category": {"name": "Ideas", "slug": "ideas"},
+                                    "author": {"login": "bot"},
+                                    "comments": {"totalCount": 0},
+                                    "reactions": {"totalCount": 0},
+                                },
+                                {
+                                    "number": 2,
+                                    "title": "Auto idea (human reacted)",
+                                    "body": "<!-- scout-key: workflow:export -->\nProposal",
+                                    "url": "https://example.com/2",
+                                    "updatedAt": "2026-01-01T00:00:00Z",
+                                    "createdAt": "2026-01-01T00:00:00Z",
+                                    "category": {"name": "Ideas", "slug": "ideas"},
+                                    "author": {"login": "bot"},
+                                    "comments": {"totalCount": 0},
+                                    "reactions": {"totalCount": 1},
+                                },
+                            ],
+                        },
+                    }
+                }
+            }
+
+            with (
+                mock.patch.object(preflight, "BASE_DIR", out),
+                mock.patch.object(preflight, "STATE_PATH", out / "state.json"),
+                mock.patch.object(preflight, "STATE_LOCK_PATH", out / "state.lock"),
+                mock.patch.object(preflight, "DISCUSSIONS_STATE_PATH", out / "discussions_state.json"),
+                mock.patch.object(preflight, "SCOUT_STATE_PATH", out / "scout_state.json"),
+                mock.patch.object(preflight, "SCOUT_SOURCES_LOG_PATH", out / "scout-sources.jsonl"),
+                mock.patch.object(preflight, "LOG_DIR", out / "logs"),
+                mock.patch.object(preflight, "run_cmd", return_value=(0, json.dumps(fake_graphql), "")),
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(preflight.cmd_scout(argparse.Namespace()), 0)
+                scout_out = json.loads(buf.getvalue())
+                self.assertTrue(scout_out["should_run"])
+                self.assertEqual(scout_out["category_id"], "DIC_ideas")
+                self.assertEqual(scout_out["mode"], "auto_post")
+                self.assertTrue(scout_out["redact_external_refs"])
+                self.assertEqual(scout_out["existing_keys"], ["workflow:export", "workflow:retry"])
+
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    self.assertEqual(preflight.cmd_discussions(argparse.Namespace()), 0)
+                disc_out = json.loads(buf2.getvalue())
+                self.assertEqual([i["number"] for i in disc_out["items"]], [2])
+                self.assertEqual(disc_out["skipped_scout_unconfirmed"], [1])
+
+                buf3 = io.StringIO()
+                with contextlib.redirect_stdout(buf3):
+                    rc = preflight.cmd_record_scout(
+                        argparse.Namespace(
+                            key="workflow:batch-fix",
+                            status="posted",
+                            title="Batch fix",
+                            discussion_number=3,
+                            discussion_url="https://example.com/3",
+                            private_source="https://private.example/source",
+                            note="trial",
+                        )
+                    )
+                self.assertEqual(rc, 0)
+                private_log = out / "scout-sources.jsonl"
+                self.assertTrue(private_log.exists())
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(private_log.stat().st_mode), 0o600)
+                self.assertIn("private.example", private_log.read_text(encoding="utf-8"))
+
+                buf4 = io.StringIO()
+                with contextlib.redirect_stdout(buf4):
+                    self.assertEqual(preflight.cmd_digest(argparse.Namespace(hours=24, offline=True)), 0)
+                digest = json.loads(buf4.getvalue())
+                self.assertEqual(len(digest["recent_scout"]), 1)
+                self.assertEqual(digest["recent_scout"][0]["key"], "workflow:batch-fix")
+
 
 if __name__ == "__main__":
     unittest.main()

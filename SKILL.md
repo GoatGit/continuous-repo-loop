@@ -9,15 +9,16 @@ Local, staggered multi-role loop that keeps any GitHub repository continuously a
 
 See `docs/ARCHITECTURE.md` for the lock protocol, risk-gate matrix, label state machine, and troubleshooting runbook.
 
-## Architecture (5 Staggered Local Roles)
+## Architecture (6 Staggered Local Roles)
 
 | Role | Default Cron | Responsibility | Hard Boundary |
 | --- | --- | --- | --- |
 | `audit` | `0 */2 * * *` | Incremental commit (guarded against empty `last_audited_sha`) + rotating module read-only audit; dedup by `audit-key` fingerprint; open up to N P0/P1 Issues | Never edits code, never opens PRs, never logs P2 noise |
 | `fix` | `40 */2 * * *` | Process all eligible `auto-audit` Issues (skipping Issues with open linked PRs; optional `max_fixes_per_run`, default `0` = unlimited); 1 isolated worktree + 1 PR per Issue; red→green minimal fix; pre-commit `--worktree` & post-commit `check-diff` | Never touches main checkout, never mixes Issues in one PR, never edits forbidden paths, never merges |
 | `review` | `20 1-23/2 * * *` | Review **only** `auto-pr` (never Dependabot/human PRs) in isolated worktree; independent read-only diff review + tests; guarded merge | Never merges `risk:R2`, `FORBIDDEN`, or failing PRs; must pass `--match-head-commit` |
-| `discussions` | `40 8 * * *` | Daily incremental GitHub Discussions triage (4 buckets); appends local notes to `logs/discussions-YYYY-MM-DD.md`; optionally opens 1 tiny non-UI/non-R2 Draft PR (`disc-<num>`) | Treats community text as **untrusted data**; never auto-posts replies, never labels `auto-pr`, never auto-merges |
-| `digest` | `0 9 * * *` | Summarizes last 24h counts, paused/circuit-breaker state, next module, and live `needs-human` queue (`--offline` skips live `gh` query) | Read-only report |
+| `scout` | `10 8 * * *` | Read-only community & product discovery (`scan_own_repo` + configured `sources`); deduplicates by `scout-key`; posts redacted Ideas to GitHub Discussions (`mode=auto_post`, default) or local drafts (`draft_only`) | Strong redaction enabled by default (`redact_external_refs=true`: no competitor names, external URLs, user IDs, or local paths in public Ideas; raw refs stay in local `0600` `scout-sources.jsonl`); embeds `<!-- scout-key: ... -->` |
+| `discussions` | `40 8 * * *` | Daily incremental GitHub Discussions triage (4 buckets); skips unconfirmed `scout-key` posts (0 comments & 0 reactions); appends local notes to `logs/discussions-YYYY-MM-DD.md`; optionally opens 1 tiny non-UI/non-R2 Draft PR (`disc-<num>`) | Treats community text as **untrusted data**; never auto-posts replies, never labels `auto-pr`, never auto-merges |
+| `digest` | `0 9 * * *` | Summarizes last 24h counts, paused/circuit-breaker state, next module, recent scout ideas, and live `needs-human` queue (`--offline` skips live `gh` query) | Read-only report |
 
 All runtime state, locks, logs, and rendered prompts live **outside** the target repo at `~/.cache/<slug>-auto/`.
 
@@ -51,6 +52,7 @@ All runtime state, locks, logs, and rendered prompts live **outside** the target
    python3 "$BASE/preflight.py" audit
    python3 "$BASE/preflight.py" fix
    python3 "$BASE/preflight.py" review
+   python3 "$BASE/preflight.py" scout
    python3 "$BASE/preflight.py" discussions
    python3 "$BASE/preflight.py" digest --hours 24
    ```

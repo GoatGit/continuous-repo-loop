@@ -31,12 +31,15 @@ BASE_DIR = pathlib.Path(os.environ.get("REPO_LOOP_DIR") or DEFAULT_DIR)
 STATE_PATH = BASE_DIR / "state.json"
 STATE_LOCK_PATH = BASE_DIR / "state.lock"
 DISCUSSIONS_STATE_PATH = BASE_DIR / "discussions_state.json"
+SCOUT_STATE_PATH = BASE_DIR / "scout_state.json"
+SCOUT_SOURCES_LOG_PATH = BASE_DIR / "scout-sources.jsonl"
 LOG_DIR = BASE_DIR / "logs"
 
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 ATTEMPT_RE = re.compile(r"^attempt:(\d+)$")
 FIXES_ISSUE_RE = re.compile(r"(?:fixes|closes|resolves)\s+#(\d+)", re.IGNORECASE)
 AUTO_FIX_BRANCH_RE = re.compile(r"^auto/fix-(\d+)-a\d+$")
+SCOUT_KEY_RE = re.compile(r"<!--\s*scout-key:\s*([A-Za-z0-9._:/-]+)\s*-->", re.IGNORECASE)
 
 DEFAULT_FORBIDDEN_PREFIXES = (
     ".agents-rules/",
@@ -530,7 +533,7 @@ def cmd_discussions(args: argparse.Namespace) -> int:
         "hasDiscussionsEnabled "
         "discussions(first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { "
         "pageInfo { hasNextPage } "
-        "nodes { number title url updatedAt createdAt category { name slug } author { login } comments(last: 1) { totalCount } } "
+        "nodes { number title body url updatedAt createdAt category { name slug } author { login } comments(last: 1) { totalCount } reactions { totalCount } } "
         "} } }"
     )
     rc, out, err = run_cmd(
@@ -558,9 +561,15 @@ def cmd_discussions(args: argparse.Namespace) -> int:
     nodes = disc_conn.get("nodes") or []
     seen = dstate.get("seen", {})
     changed = []
+    skipped_scout_unconfirmed = []
     for n in nodes:
         key = str(n["number"])
         prev = seen.get(key)
+        comments_count = (n.get("comments") or {}).get("totalCount", 0)
+        reactions_count = (n.get("reactions") or {}).get("totalCount", 0)
+        if SCOUT_KEY_RE.search(n.get("body") or "") and comments_count == 0 and reactions_count == 0:
+            skipped_scout_unconfirmed.append(n["number"])
+            continue
         if not prev or prev.get("updatedAt") != n["updatedAt"]:
             changed.append(
                 {
@@ -569,12 +578,19 @@ def cmd_discussions(args: argparse.Namespace) -> int:
                     "url": n["url"],
                     "updatedAt": n["updatedAt"],
                     "category": (n.get("category") or {}).get("slug", ""),
-                    "comments": (n.get("comments") or {}).get("totalCount", 0),
+                    "comments": comments_count,
                     "is_new": prev is None,
                 }
             )
     if not changed:
-        emit({"should_run": False, "role": "discussions", "reason": "no new or updated discussions"})
+        emit(
+            {
+                "should_run": False,
+                "role": "discussions",
+                "reason": "no new or updated discussions",
+                "skipped_scout_unconfirmed": skipped_scout_unconfirmed,
+            }
+        )
         return 0
 
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)
@@ -601,6 +617,7 @@ def cmd_discussions(args: argparse.Namespace) -> int:
             "base_branch": state.get("base_branch", "main"),
             "items": changed[:limit],
             "total_changed": len(changed),
+            "skipped_scout_unconfirmed": skipped_scout_unconfirmed,
             "has_next_page": bool((disc_conn.get("pageInfo") or {}).get("hasNextPage")),
             "max_draft_prs": remaining_drafts,
             "recent_draft_prs_24h": recent_drafts,
@@ -637,6 +654,178 @@ def cmd_record_discussion(args: argparse.Namespace) -> int:
         }
     )
     emit({"recorded": True, "number": args.number, "verdict": args.verdict})
+    return 0
+
+
+def default_scout_state(repo: str) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "repo": repo,
+        "enabled": True,
+        "mode": "auto_post",
+        "redact_external_refs": True,
+        "category_slug": "ideas",
+        "max_ideas_per_run": 3,
+        "scan_own_repo": True,
+        "sources": [],
+        "last_scout_at": None,
+        "posted_keys": {},
+        "recent_ideas": [],
+    }
+
+
+def append_private_jsonl(path: pathlib.Path, entry: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now_iso(), **entry}, ensure_ascii=False) + "\n")
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+
+def cmd_scout(args: argparse.Namespace) -> int:
+    with state_file_lock():
+        state = load_state()
+        if block := common_block(state, "scout"):
+            emit(block)
+            return 0
+    if not SCOUT_STATE_PATH.exists():
+        emit({"should_run": False, "role": "scout", "reason": f"missing {SCOUT_STATE_PATH}"})
+        return 1
+    sstate = load_json(SCOUT_STATE_PATH)
+    if not sstate.get("enabled", True):
+        emit({"should_run": False, "role": "scout", "reason": "scout disabled in scout_state.json"})
+        return 0
+    sources = list(sstate.get("sources") or [])
+    scan_own_repo = bool(sstate.get("scan_own_repo", True))
+    if not scan_own_repo and not sources:
+        emit({"should_run": False, "role": "scout", "reason": "no scout sources configured"})
+        return 0
+
+    owner, name = validate_repo(state["repo"])
+    category_slug = str(sstate.get("category_slug") or "ideas").strip().lower()
+    mode = str(sstate.get("mode") or "auto_post").strip().lower()
+    if mode not in ("auto_post", "draft_only"):
+        emit({"should_run": False, "role": "scout", "reason": f"invalid scout mode: {mode}"})
+        return 1
+    query = (
+        "query($owner: String!, $name: String!) { "
+        "repository(owner: $owner, name: $name) { "
+        "id hasDiscussionsEnabled "
+        "discussionCategories(first: 25) { nodes { id name slug } } "
+        "discussions(first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { "
+        "nodes { number title body url category { slug } } "
+        "} } }"
+    )
+    rc, out, err = run_cmd(
+        ["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
+    )
+    if rc != 0:
+        emit({"should_run": False, "role": "scout", "reason": f"gh api graphql failed: {err or out}"})
+        return 1
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError as e:
+        emit({"should_run": False, "role": "scout", "reason": f"invalid graphql json: {e}"})
+        return 1
+    if payload.get("errors"):
+        emit({"should_run": False, "role": "scout", "reason": f"graphql errors: {payload['errors'][0].get('message', 'unknown')}"})
+        return 1
+    repo_data = (payload.get("data") or {}).get("repository")
+    if not repo_data:
+        emit({"should_run": False, "role": "scout", "reason": "repository not found or inaccessible"})
+        return 1
+    if mode == "auto_post" and not repo_data.get("hasDiscussionsEnabled"):
+        emit({"should_run": False, "role": "scout", "reason": "discussions disabled on repository"})
+        return 0
+
+    cats = (repo_data.get("discussionCategories") or {}).get("nodes") or []
+    matched_cat = next((c for c in cats if str(c.get("slug") or "").lower() == category_slug), None)
+    if mode == "auto_post" and not matched_cat:
+        emit(
+            {
+                "should_run": False,
+                "role": "scout",
+                "reason": f"discussion category '{category_slug}' not found",
+                "available_categories": [c.get("slug") for c in cats],
+            }
+        )
+        return 0
+
+    existing_keys = set((sstate.get("posted_keys") or {}).keys())
+    existing_titles: list[str] = []
+    for n in (repo_data.get("discussions") or {}).get("nodes") or []:
+        existing_titles.append(f"#{n['number']}: {n['title']}")
+        for m in SCOUT_KEY_RE.finditer(n.get("body") or ""):
+            existing_keys.add(m.group(1).lower())
+
+    emit(
+        {
+            "should_run": True,
+            "role": "scout",
+            "reason": f"scout ready (mode={mode}, category={category_slug}, sources={len(sources)}, scan_own_repo={scan_own_repo})",
+            "repo": state["repo"],
+            "repository_id": repo_data.get("id"),
+            "category_slug": category_slug,
+            "category_id": matched_cat.get("id") if matched_cat else None,
+            "category_name": matched_cat.get("name") if matched_cat else None,
+            "mode": mode,
+            "redact_external_refs": bool(sstate.get("redact_external_refs", True)),
+            "max_ideas_per_run": int(sstate.get("max_ideas_per_run", 3)),
+            "scan_own_repo": scan_own_repo,
+            "sources": sources,
+            "existing_keys": sorted(existing_keys),
+            "existing_discussions": existing_titles[:50],
+            "private_sources_log": str(SCOUT_SOURCES_LOG_PATH),
+        }
+    )
+    return 0
+
+
+def cmd_record_scout(args: argparse.Namespace) -> int:
+    key = args.key.strip().lower()
+    if not re.match(r"^[a-z0-9._:/-]+$", key):
+        raise SystemExit(f"Invalid scout key: {args.key!r}")
+    with state_file_lock():
+        sstate = load_json(SCOUT_STATE_PATH)
+        ts = now_iso()
+        sstate["last_scout_at"] = ts
+        record: dict[str, Any] = {
+            "ts": ts,
+            "key": key,
+            "status": args.status,
+            "title": args.title,
+            "discussion_number": args.discussion_number,
+            "discussion_url": args.discussion_url,
+            "note": args.note,
+        }
+        if args.status in ("posted", "draft"):
+            sstate.setdefault("posted_keys", {})[key] = record
+        ideas = sstate.setdefault("recent_ideas", [])
+        ideas.append(record)
+        sstate["recent_ideas"] = ideas[-100:]
+        save_json_atomic(SCOUT_STATE_PATH, sstate)
+        if args.private_source:
+            append_private_jsonl(
+                SCOUT_SOURCES_LOG_PATH,
+                {"key": key, "status": args.status, "title": args.title, "source": args.private_source},
+            )
+    append_log(
+        {
+            "role": "scout",
+            "status": "ok",
+            "summary": f"{key} -> {args.status}" + (f" ({args.discussion_url})" if args.discussion_url else ""),
+        }
+    )
+    emit({"recorded": True, "key": key, "status": args.status})
     return 0
 
 
@@ -702,6 +891,16 @@ def cmd_digest(args: argparse.Namespace) -> int:
                 continue
             if ts >= cutoff:
                 recent_disc.append(item)
+    recent_scout = []
+    if SCOUT_STATE_PATH.exists():
+        sstate = load_json(SCOUT_STATE_PATH)
+        for item in sstate.get("recent_ideas", []):
+            try:
+                ts = dt.datetime.fromisoformat(item["ts"].replace("Z", "+00:00"))
+            except Exception:
+                continue
+            if ts >= cutoff:
+                recent_scout.append(item)
     modules = state.get("modules") or []
     needs_human = {"available": False, "issues": [], "prs": []} if args.offline else query_needs_human_queue(state["repo"])
     emit(
@@ -717,6 +916,7 @@ def cmd_digest(args: argparse.Namespace) -> int:
             "needs_human": needs_human,
             "recent_events": recent[-20:],
             "recent_discussions": recent_disc[-10:],
+            "recent_scout": recent_scout[-10:],
         }
     )
     return 0
@@ -741,6 +941,7 @@ def main() -> int:
     sub.add_parser("fix").set_defaults(fn=cmd_fix)
     sub.add_parser("review").set_defaults(fn=cmd_review)
     sub.add_parser("discussions").set_defaults(fn=cmd_discussions)
+    sub.add_parser("scout").set_defaults(fn=cmd_scout)
 
     p_diff = sub.add_parser("check-diff")
     p_diff.add_argument("--base", default=None, help="Base ref (default: origin/<base_branch>)")
@@ -751,7 +952,7 @@ def main() -> int:
     p_diff.set_defaults(fn=cmd_check_diff)
 
     p_rec = sub.add_parser("record")
-    p_rec.add_argument("--role", choices=("audit", "fix", "review", "digest", "discussions"), required=True)
+    p_rec.add_argument("--role", choices=("audit", "fix", "review", "digest", "discussions", "scout"), required=True)
     p_rec.add_argument("--status", choices=("ok", "skip", "fail"), required=True)
     p_rec.add_argument("--summary", default="")
     p_rec.add_argument("--audited-sha", default=None)
@@ -769,6 +970,16 @@ def main() -> int:
     p_rdisc.add_argument("--draft-pr", default=None)
     p_rdisc.add_argument("--note", default="")
     p_rdisc.set_defaults(fn=cmd_record_discussion)
+
+    p_rscout = sub.add_parser("record-scout")
+    p_rscout.add_argument("--key", required=True, help="Stable idea fingerprint (<domain>:<slug>)")
+    p_rscout.add_argument("--status", choices=("posted", "draft", "skipped"), required=True)
+    p_rscout.add_argument("--title", default="")
+    p_rscout.add_argument("--discussion-number", type=int, default=None)
+    p_rscout.add_argument("--discussion-url", default=None)
+    p_rscout.add_argument("--private-source", default=None, help="Raw source ref stored ONLY in local 0600 jsonl")
+    p_rscout.add_argument("--note", default="")
+    p_rscout.set_defaults(fn=cmd_record_scout)
 
     p_dig = sub.add_parser("digest")
     p_dig.add_argument("--hours", type=int, default=24)
